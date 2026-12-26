@@ -75,9 +75,12 @@ def causality_est_with_sig_norm(xx,n_step=1,dt=1):
     '''
     
     nt,nv = xx.shape
+    if not isinstance(n_step, (int, np.integer)) or not 1 <= n_step < nt - 1:
+        raise ValueError("n_step must be an integer with 1 <= n_step < len(xx) - 1")
+    step_dt = n_step*dt
 
-    dx = (xx[n_step:,:]-xx[:-1,:])/(n_step*dt)
-    x = xx[:-1,:]
+    dx = (xx[n_step:,:]-xx[:-n_step,:])/step_dt
+    x = xx[:-n_step,:]
     del(xx)
 
     entropy_transfer = np.zeros((nv,nv))
@@ -88,7 +91,7 @@ def causality_est_with_sig_norm(xx,n_step=1,dt=1):
     C = np.cov(x_tmp.T)        
     for j in range(nv): #j is locations of dx
         for i in range(nv): #i is locations of x
-            dC[i,j] = np.sum((x[:,i]-np.mean(x[:,i]))*(dx[:,j]-np.mean(dx[:,j])))/(nt-2)
+            dC[i,j] = np.sum((x[:,i]-np.mean(x[:,i]))*(dx[:,j]-np.mean(dx[:,j])))/(nt-n_step-1)
     aln = np.dot(np.linalg.inv(C),dC).T
     for j in range(nv): #j is locations of dx
         entropy_generation[j,j] = aln[j,j]
@@ -105,7 +108,7 @@ def causality_est_with_sig_norm(xx,n_step=1,dt=1):
         for j in range(nv):
             R[:,i] = R[:,i]-aln[i,j]*x[:,j]
     Q = np.sum(R*R,axis=0)
-    b = np.sqrt(Q*dt/(nt-n_step)) 
+    b = np.sqrt(Q*step_dt/(nt-n_step))
     dH_noise = np.zeros_like(b)
     for i in range(nv):
         dH_noise[i] = b[i]*b[i]/(2.*C[i,i])
@@ -119,22 +122,22 @@ def causality_est_with_sig_norm(xx,n_step=1,dt=1):
         for j in range(nv):
             prop[i,j]=tmp[i,j]/Z       
     ###################估计方差###############################
-    N = nt-1
+    N = nt-n_step
     var_T = np.zeros((nv,nv))
     var_coef = np.zeros(nv)
     NI = np.zeros((nv, nv+2, nv+2))
     for i in range(nv):
-        NI[i, 0, 0] = N * dt / (b[i] * b[i])
-        NI[i, nv+1, nv+1] = 3 * dt / (b[i]*b[i]*b[i]*b[i]) * \
+        NI[i, 0, 0] = N * step_dt / (b[i] * b[i])
+        NI[i, nv+1, nv+1] = 3 * step_dt / (b[i]*b[i]*b[i]*b[i]) * \
         np.sum(R[:,i]*R[:,i]) - N / (b[i]*b[i])
         for j in range(nv):
-            NI[i,0,j+1]=dt/(b[i]*b[i])*np.sum(x[:,j])
-        NI[i,0,nv+1] = 2*dt/(b[i]*b[i]*b[i])*np.sum(R[:,i])
+            NI[i,0,j+1]=step_dt/(b[i]*b[i])*np.sum(x[:,j])
+        NI[i,0,nv+1] = 2*step_dt/(b[i]*b[i]*b[i])*np.sum(R[:,i])
         for k in range(nv):
             for j in range(nv):
-                NI[i,j+1,k+1]=dt/(b[i]*b[i])*np.sum(x[:,j]*x[:,k])
+                NI[i,j+1,k+1]=step_dt/(b[i]*b[i])*np.sum(x[:,j]*x[:,k])
         for j in range(nv):
-            NI[i,j+1,nv+1]=2*dt/(b[i]*b[i]*b[i])*np.sum(R[:,i]*x[:,j])
+            NI[i,j+1,nv+1]=2*step_dt/(b[i]*b[i]*b[i])*np.sum(R[:,i]*x[:,j])
         for j in range(nv+2):
             for k in range(j):
                 NI[i,j,k]=NI[i,k,j]
@@ -167,8 +170,12 @@ def causal_est_matrix(X,n_step=1,dt=1):
     Get covariance matrix of X
     '''
     nx, nt = X.shape
+    if not isinstance(n_step, (int, np.integer)) or not 1 <= n_step < nt - 1:
+        raise ValueError("n_step must be an integer with 1 <= n_step < X.shape[1] - 1")
+    step_dt = n_step*dt
+    X_slice = X[:,:-n_step]
     # C = np.cov(X)
-    C = np.cov(X[:,:-n_step]) # ? using this gives the same result as the above function
+    C = np.cov(X_slice) # ? using this gives the same result as the above function
 
     '''
     Get sample covariance matrix of X and its derivative
@@ -176,7 +183,7 @@ def causal_est_matrix(X,n_step=1,dt=1):
     dX = (X[:, n_step:]- X[:, :-n_step])/(n_step*dt)
 
     # dC = np.cov(X[:,:-n_step], dX)
-    dC = (X[:,:-n_step] - np.mean(X[:,:-n_step], axis=1, keepdims=True)) @ (dX - np.mean(dX, axis=1,keepdims=True)).T / (nt - 1 - n_step)
+    dC = (X_slice - np.mean(X_slice, axis=1, keepdims=True)) @ (dX - np.mean(dX, axis=1,keepdims=True)).T / (nt - 1 - n_step)
     # dC = (X[:,:-1] - np.mean(X[:,:-1], axis=1, keepdims=True)) @ (dX - np.mean(dX, axis=1,keepdims=True)).T / (X.shape[1] - 1 - n_step)
     
     # dC = (X[:,n_step:] - np.mean(X[:,n_step:], axis=1, keepdims=True)) @ (dX - np.mean(dX, axis=1,keepdims=True)).T / (X.shape[1] - 1)
@@ -196,12 +203,12 @@ def causal_est_matrix(X,n_step=1,dt=1):
     # C_diag = np.eyes(T_pre.shape[0])*C)
     cM = (C@C_diag)*T_pre
 
-    ff = np.mean(dX,axis=1) - (np.mean(X[:,:-1],axis=1,keepdims=True).T @ T_pre).squeeze()
+    ff = np.mean(dX,axis=1) - (np.mean(X_slice,axis=1,keepdims=True).T @ T_pre).squeeze()
 
-    RR = dX - ff[:,None] - T_pre.T@X[:,:-1]
+    RR = dX - ff[:,None] - T_pre.T@X_slice
 
     QQ = np.sum(RR**2, axis=-1)
-    bb = np.sqrt(QQ*dt/(nt-n_step))
+    bb = np.sqrt(QQ*step_dt/(nt-n_step))
     dH_noise = bb**2/2/np.diag(C)
 
     ###################  Normalization  ######################## 
@@ -211,21 +218,21 @@ def causal_est_matrix(X,n_step=1,dt=1):
     cM_Z = cM / ZZ
 
     ###################  Variance estimation w Fisher Matrix ###############################
-    N = nt-1
+    N = nt-n_step
 
     NNI = np.zeros((nx,nx+2,nx+2))
 
-    center = X[:,:-1] @ X[:,:-1].T
+    center = X_slice @ X_slice.T
     RS1 = np.sum(RR, axis=-1)
     RS2 = np.sum(RR**2, axis=-1)
 
-    center = dt/bb[:,None,None]**2 * center[None,...]
-    top_center = (dt/bb[:,None]**2) @ np.sum(X[:,:-1], axis=-1,keepdims=True).T
-    right_center = (2*dt/bb[:,None]**3) * ( RR @ X[:,:-1].T )
+    center = step_dt/bb[:,None,None]**2 * center[None,...]
+    top_center = (step_dt/bb[:,None]**2) @ np.sum(X_slice, axis=-1,keepdims=True).T
+    right_center = (2*step_dt/bb[:,None]**3) * ( RR @ X_slice.T )
 
-    top_left_corner = N*dt/bb**2
-    top_right_corner = 2*dt/bb**3*RS1
-    bottom_right_corner = 3*dt/bb**4*RS2 - N/bb**2
+    top_left_corner = N*step_dt/bb**2
+    top_right_corner = 2*step_dt/bb**3*RS1
+    bottom_right_corner = 3*step_dt/bb**4*RS2 - N/bb**2
     
     NNI[:,1:-1,1:-1] = center
 

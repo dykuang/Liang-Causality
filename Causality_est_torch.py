@@ -60,7 +60,8 @@ def _variance_diag(C, X_slice, RR, bb, dt, N):
         X_slice: (B, nx, T)   the regressor history X[:, :-n_step]
         RR:      (B, nx, T)    residuals
         bb:      (B, nx)       per-variable noise amplitude
-        dt, N:   scalars
+        dt:      full increment lag, n_step times the base sampling interval
+        N:       number of increments
     Returns:
         var: (B, nx, nx) with var[b, i, j] the variance for target i, regressor j
         (the caller transposes the last two dims to match the public layout).
@@ -146,6 +147,9 @@ def causal_est_matrix(X, n_step=1, dt=1, device=None):
         X = X.to(device)
     
     nx, nt = X.shape
+    if not isinstance(n_step, (int, np.integer)) or not 1 <= n_step < nt - 1:
+        raise ValueError("n_step must be an integer with 1 <= n_step < X.shape[1] - 1")
+    step_dt = n_step * dt
     
     # Get covariance matrix
     X_centered = X[:,:-n_step] - X[:,:-n_step].mean(dim=1, keepdim=True)
@@ -170,7 +174,7 @@ def causal_est_matrix(X, n_step=1, dt=1, device=None):
     RR = dX - ff.unsqueeze(1) - T_pre.T @ X[:,:-n_step]
 
     QQ = torch.sum(RR**2, dim=-1)
-    bb = torch.sqrt(QQ*dt/(nt-n_step))
+    bb = torch.sqrt(QQ*step_dt/(nt-n_step))
     dH_noise = bb**2/2/torch.diag(C)
 
     # Normalization
@@ -179,9 +183,9 @@ def causal_est_matrix(X, n_step=1, dt=1, device=None):
 
     # Variance estimation via the Fisher information matrix (Schur/Woodbury form,
     # see _variance_diag): avoids building/inverting the (nx, nx+2, nx+2) tensor.
-    N = nt - 1
+    N = nt - n_step
     var = _variance_diag(C.unsqueeze(0), X[:, :-n_step].unsqueeze(0),
-                         RR.unsqueeze(0), bb.unsqueeze(0), dt, N)[0]
+                         RR.unsqueeze(0), bb.unsqueeze(0), step_dt, N)[0]
 
     return cM, var.T, cM_Z
 
@@ -198,6 +202,9 @@ class LiangCausalityEstimator(torch.nn.Module):
         device = x.device
         n_step = self.n_step
         dt = self.dt
+        if not isinstance(n_step, (int, np.integer)) or not 1 <= n_step < nt - 1:
+            raise ValueError("n_step must be an integer with 1 <= n_step < x.shape[2] - 1")
+        step_dt = n_step * dt
         
         # Vectorized computation across batch dimension
         X_slice = x[:, :, :-n_step]  # (batch, nx, nt-n_step)
@@ -226,7 +233,7 @@ class LiangCausalityEstimator(torch.nn.Module):
         RR = dX - ff.unsqueeze(2) - torch.bmm(T_pre.transpose(1, 2), X_slice)
         
         QQ = torch.sum(RR**2, dim=-1)
-        bb = torch.sqrt(QQ * dt / (nt - n_step))
+        bb = torch.sqrt(QQ * step_dt / (nt - n_step))
         dH_noise = bb**2 / 2 / torch.diagonal(C, dim1=1, dim2=2)
         
         # Normalization
@@ -237,8 +244,8 @@ class LiangCausalityEstimator(torch.nn.Module):
         # form, see _variance_diag): one nx-by-nx inverse per batch item plus
         # closed-form 2x2 inverses, instead of allocating/inverting a
         # (batch, nx, nx+2, nx+2) tensor.
-        N = nt - 1
-        var = _variance_diag(C, X_slice, RR, bb, dt, N)
+        N = nt - n_step
+        var = _variance_diag(C, X_slice, RR, bb, step_dt, N)
 
         return cM, var.transpose(1, 2), cM_Z
 

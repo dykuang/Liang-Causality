@@ -71,6 +71,16 @@ causality, variance, normalized_causality = model(XY)
 They should provide the same result (`float32` works for most of the time, but `float64` may be needed for some cases). Please find some more examples in `example.ipynb`.
 
 
+## Multi-step estimation and tests
+
+For `n_step=m`, the derivative lag is `m*dt`; state histories and residual/noise calculations use that same full lag. Values of `m` greater than one produce overlapping increments. The Fisher-information variance uses the full-lag Gaussian-transition approximation but does not model the additional overlap dependence, so interpret multi-step significance estimates cautiously.
+
+Run the regression suite with:
+```
+python3 -m unittest -v test_causality_estimation.py
+```
+The suite checks one-step example compatibility, aligned multi-step moments, NumPy fast/legacy agreement, and, when PyTorch is installed, NumPy/Torch function and module agreement.
+
 ## Reference
 Please kindly cite this repository and following papers if you find this repo helpful in your project.  
     📑 X.San Liang, "[Normalized Multivariate Time Series Causality Analysis and Causal Graph Reconstruction](https://www.mdpi.com/1099-4300/23/6/679)", (2021)   
