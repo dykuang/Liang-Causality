@@ -18,7 +18,11 @@ from typing import Optional
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
-from lk_statistics import LKSufficientStatistics, prepare_lk_statistics
+from lk_statistics import (
+    LKSufficientStatistics,
+    _nonzero_or_epsilon,
+    prepare_lk_statistics,
+)
 
 
 LKInput = Tensor | LKSufficientStatistics
@@ -186,7 +190,8 @@ def random_projection_covariance_ratio(
     diagonal = torch.diagonal(gram, dim1=-2, dim2=-1)
     if eps is None:
         eps = torch.finfo(z.dtype).eps
-    return gram / diagonal.unsqueeze(-2).clamp_min(eps)
+    denominator = _nonzero_or_epsilon(diagonal, eps)
+    return gram / denominator.unsqueeze(-2)
 
 
 def exact_covariance_ratio(
@@ -217,7 +222,8 @@ def _sampled_covariance_ratio_targets(
     denominator = z[:, j].square().sum(dim=-1)
     if eps is None:
         eps = torch.finfo(z.dtype).eps
-    return numerator / denominator.clamp_min(eps), pairs
+    denominator = _nonzero_or_epsilon(denominator, eps)
+    return numerator / denominator, pairs
 
 
 def sampled_covariance_ratio_loss(
@@ -395,42 +401,39 @@ class LowRankCorrelationHead(nn.Module):
 
     @staticmethod
     def _scale_ratio(numerator: Tensor, denominator: Tensor, eps: float) -> Tensor:
-        denominator = torch.where(
-            denominator.abs() < eps, denominator.new_full((), eps), denominator
-        )
-        return numerator / denominator
+        return numerator / _nonzero_or_epsilon(denominator, eps)
 
     @staticmethod
-    def _normalization_factors(factors: Tensor) -> tuple[Tensor, torch.dtype, float]:
+    def _normalization_factors(factors: Tensor) -> tuple[Tensor, torch.dtype]:
+        """Return unit-norm rows without underflow/overflow; zero rows stay zero."""
         output_dtype = factors.dtype
         compute_dtype = _normalization_dtype(output_dtype)
         normalized_factors = factors.to(dtype=compute_dtype)
-        return normalized_factors, output_dtype, torch.finfo(compute_dtype).eps
+        eps = torch.finfo(compute_dtype).eps
 
-    @staticmethod
-    def _normalized_inner_product(
-        inner_product: Tensor,
-        left_squared_norm: Tensor,
-        right_squared_norm: Tensor,
-        eps: float,
-    ) -> Tensor:
-        denominator = (left_squared_norm * right_squared_norm).sqrt().clamp_min(eps)
-        return inner_product / denominator
+        # Scale each row to max magnitude one before computing its norm. This
+        # avoids forming squared norms (or their pairwise product) in the
+        # original units. A zero row remains zero under the explicit convention.
+        row_scale = normalized_factors.abs().amax(dim=-1, keepdim=True)
+        safe_scale = torch.where(
+            row_scale != 0, row_scale, torch.ones_like(row_scale)
+        )
+        scaled = normalized_factors / safe_scale
+        # Every nonzero scaled row has squared norm >= 1. Clamping below that
+        # range affects only zero rows and also keeps their backward pass finite.
+        scaled_norm = scaled.square().sum(dim=-1, keepdim=True).clamp_min(eps).sqrt()
+        normalized_factors = scaled / scaled_norm
+        return normalized_factors, output_dtype
 
     @staticmethod
     def score_pairs(factors: Tensor, scales: Tensor, pairs: Tensor, eps: float) -> Tensor:
         pairs = pairs.to(device=factors.device, dtype=torch.long)
         i, j = pairs.unbind(dim=1)
-        normalized_factors, output_dtype, normalization_eps = (
+        normalized_factors, output_dtype = (
             LowRankCorrelationHead._normalization_factors(factors)
         )
         u_i, u_j = normalized_factors[:, i], normalized_factors[:, j]
-        rho = LowRankCorrelationHead._normalized_inner_product(
-            (u_i * u_j).sum(dim=-1),
-            u_i.square().sum(dim=-1),
-            u_j.square().sum(dim=-1),
-            normalization_eps,
-        )
+        rho = (u_i * u_j).sum(dim=-1)
         scale_ratio = LowRankCorrelationHead._scale_ratio(
             scales[:, i], scales[:, j], eps
         )
@@ -438,14 +441,10 @@ class LowRankCorrelationHead(nn.Module):
 
     @staticmethod
     def correlation(factors: Tensor) -> Tensor:
-        normalized_factors, output_dtype, eps = (
+        normalized_factors, output_dtype = (
             LowRankCorrelationHead._normalization_factors(factors)
         )
-        gram = normalized_factors @ normalized_factors.transpose(1, 2)
-        diagonal = torch.diagonal(gram, dim1=-2, dim2=-1)
-        rho = LowRankCorrelationHead._normalized_inner_product(
-            gram, diagonal.unsqueeze(-1), diagonal.unsqueeze(-2), eps
-        )
+        rho = normalized_factors @ normalized_factors.transpose(1, 2)
         return rho.to(dtype=output_dtype)
 
     @staticmethod
@@ -473,8 +472,10 @@ class AmortizedLK(nn.Module):
     """Permutation-equivariant, label-free approximation of the LK graph.
 
     ``exact`` computes only the covariance-ratio matrix, never the LK solve.
-    ``learned_low_rank`` constructs a PSD low-rank correlation matrix and
-    rescales it with exact per-channel RMS values.
+    ``learned_pair`` predicts a normalized-channel ratio and rescales it by
+    the signed per-channel RMS values. ``learned_low_rank`` applies the same
+    rescaling to a PSD low-rank correlation matrix. Zero-norm correlation
+    factors use the explicit zero-correlation convention.
     """
 
     _H_ALIASES = {"learned": "learned_pair"}
@@ -525,9 +526,8 @@ class AmortizedLK(nn.Module):
         compute_dtype = _normalization_dtype(x.dtype)
         normalization_input = x.to(dtype=compute_dtype)
         centered = normalization_input - normalization_input.mean(dim=-1, keepdim=True)
-        rms = centered.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(
-            torch.finfo(compute_dtype).eps
-        )
+        rms = centered.square().mean(dim=-1, keepdim=True).sqrt()
+        rms = _nonzero_or_epsilon(rms, torch.finfo(compute_dtype).eps)
         anchor = centered.gather(-1, centered.abs().argmax(dim=-1, keepdim=True))
         signed_scales = rms * torch.where(
             anchor < 0, -torch.ones_like(anchor), torch.ones_like(anchor)
@@ -592,7 +592,13 @@ class AmortizedLK(nn.Module):
         if self.h_method == "learned_pair":
             if pair_features is None:
                 pair_features = self._pair_features(h, context)
-            return self.h_decoder(pair_features).squeeze(-1)
+            normalized_ratio = self.h_decoder(pair_features).squeeze(-1)
+            scale_ratio = LowRankCorrelationHead._scale_ratio(
+                scales.unsqueeze(-1),
+                scales.unsqueeze(-2),
+                _normalization_epsilon(x.dtype),
+            )
+            return normalized_ratio * scale_ratio
         factors = self.low_rank_h_head.factors(h, context)
         return self.low_rank_h_head.materialize(
             factors, scales, _normalization_epsilon(x.dtype)

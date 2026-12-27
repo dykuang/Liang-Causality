@@ -43,6 +43,18 @@ class ExactGraphTests(unittest.TestCase):
                         result, expected_result, atol=1e-5, rtol=1e-5
                     )
 
+    def test_exact_graph_preserves_small_scale_uniform_rescaling(self):
+        x = torch.tensor(
+            [[[1e-4, 0.0, -1e-4, 0.0], [1e-4, -1e-4, 0.0, 0.0]]],
+            dtype=torch.float32,
+        )
+        estimator = LiangCausalityEstimator()
+
+        base = estimator(x)[0]
+        scaled = estimator(x * 1e4)[0]
+
+        torch.testing.assert_close(base, scaled, atol=2e-6, rtol=2e-5)
+
     def test_batched_estimator_outputs_match_single_window_estimator(self):
         n_step, dt = 2, 0.5
         devices = [torch.device("cpu")]

@@ -17,6 +17,11 @@ def _statistics_computation_tensor(x: Tensor) -> Tensor:
     return x
 
 
+def _nonzero_or_epsilon(values: Tensor, eps: float) -> Tensor:
+    """Use ``eps`` only for exact zeros, preserving every nonzero scale."""
+    return torch.where(values != 0, values, torch.full_like(values, eps))
+
+
 @dataclass(frozen=True, eq=False)
 class LKSufficientStatistics:
     """Prepared LK sufficient statistics with centered state and derivative.
@@ -53,12 +58,11 @@ class LKSufficientStatistics:
         return self.covariance_ratio_with_epsilon(torch.finfo(self.state.dtype).eps)
 
     def covariance_ratio_with_epsilon(self, eps: float) -> Tensor:
-        """Return H using a caller-selected denominator clamp."""
-        # Scale back to the state Gram matrix to match the existing Torch
-        # exact-H stabilization, which clamps its diagonal at dtype eps.
+        """Return H using ``eps`` only when a target variance is exactly zero."""
         gram = self.covariance * (self.state.shape[-1] - 1)
         diagonal = torch.diagonal(gram, dim1=-2, dim2=-1)
-        return gram / diagonal.unsqueeze(-2).clamp_min(eps)
+        denominator = _nonzero_or_epsilon(diagonal, eps)
+        return gram / denominator.unsqueeze(-2)
 
 
 def prepare_lk_statistics(

@@ -32,6 +32,24 @@ class LKStatisticsTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             statistics.n_step = 1
 
+    def test_small_nonzero_variances_are_not_clamped(self):
+        x = torch.tensor(
+            [[[1e-4, 0.0, -1e-4, 0.0], [1e-4, -1e-4, 0.0, 0.0]]],
+            dtype=torch.float32,
+        )
+
+        statistics = prepare_lk_statistics(x)
+
+        # Both Gram diagonals are 2e-8, below float32 eps but nonzero.
+        self.assertLess(
+            float(statistics.covariance[0, 0, 0]),
+            torch.finfo(torch.float32).eps,
+        )
+        torch.testing.assert_close(
+            statistics.covariance_ratio,
+            torch.tensor([[[1.0, 0.5], [0.5, 1.0]]], dtype=x.dtype),
+        )
+
     def test_dense_statistics_are_lazy_and_cached(self):
         x = torch.tensor(
             [[[0, 2, 4, 6, 10], [10, 8, 4, 2, 0]]], dtype=torch.float64

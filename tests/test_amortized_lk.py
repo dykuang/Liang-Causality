@@ -5,6 +5,7 @@ import torch
 
 from amortized_lk import (
     AmortizedLK,
+    LowRankCorrelationHead,
     exact_covariance_ratio,
     random_projection_covariance_ratio,
     sampled_covariance_ratio_loss,
@@ -192,6 +193,25 @@ class AmortizedLKTests(unittest.TestCase):
         _, _, h0 = model(self.x, projection=self.projection)
         self.assertTrue(torch.allclose(h0, exact, atol=1e-12, rtol=1e-12))
 
+    def test_small_nonzero_variance_projection_and_sampled_targets(self):
+        x = torch.tensor(
+            [[[1e-4, 0.0, -1e-4, 0.0], [1e-4, -1e-4, 0.0, 0.0]]],
+            dtype=torch.float32,
+        )
+        expected = torch.tensor(
+            [[[1.0, 0.5], [0.5, 1.0]]], dtype=x.dtype
+        )
+
+        projected = random_projection_covariance_ratio(
+            x, rank=3, projection=torch.eye(3, dtype=x.dtype)
+        )
+        torch.testing.assert_close(projected, expected)
+
+        pairs = torch.tensor([[0, 0], [0, 1], [1, 0], [1, 1]])
+        h_pairs = expected[:, pairs[:, 0], pairs[:, 1]]
+        loss = sampled_covariance_ratio_pair_loss(x, h_pairs, pairs)
+        self.assertEqual(float(loss), 0.0)
+
     def test_probe_and_residual_variants_are_finite(self):
         w = torch.randn(3, 4, 4, dtype=self.x.dtype)
         for distribution in ("rademacher", "gaussian", "orthogonal"):
@@ -256,6 +276,40 @@ class AmortizedLKTests(unittest.TestCase):
         loss.backward()
         self.assertGreater(float(model.low_rank_h_head.network[0].weight.grad.norm()), 0.0)
 
+    def test_low_rank_correlation_normalizes_nonzero_factors_stably(self):
+        scales = torch.ones(1, 2, dtype=torch.float32)
+        pairs = torch.tensor([[0, 0], [0, 1], [1, 1]])
+        eps = torch.finfo(torch.float32).eps
+
+        for magnitude in (1e-20, 1e-4, 1e20):
+            with self.subTest(magnitude=magnitude):
+                factors = torch.eye(2, dtype=torch.float32).unsqueeze(0) * magnitude
+                expected = torch.eye(2, dtype=torch.float32).unsqueeze(0)
+                torch.testing.assert_close(
+                    LowRankCorrelationHead.correlation(factors), expected
+                )
+                torch.testing.assert_close(
+                    LowRankCorrelationHead.materialize(factors, scales, eps),
+                    expected,
+                )
+                torch.testing.assert_close(
+                    LowRankCorrelationHead.score_pairs(
+                        factors, scales, pairs, eps
+                    ),
+                    torch.tensor([[1.0, 0.0, 1.0]]),
+                )
+
+        zero_row = torch.tensor(
+            [[[0.0, 0.0], [1.0, 0.0]]], requires_grad=True
+        )
+        zero_correlation = LowRankCorrelationHead.correlation(zero_row)
+        torch.testing.assert_close(
+            zero_correlation,
+            torch.tensor([[[0.0, 0.0], [0.0, 1.0]]]),
+        )
+        zero_correlation.sum().backward()
+        self.assertTrue(torch.isfinite(zero_row.grad).all())
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_low_rank_correlation_structure_is_preserved_in_bfloat16(self):
         model = AmortizedLK(
@@ -291,10 +345,10 @@ class AmortizedLKTests(unittest.TestCase):
             selected, h[:, pairs[:, 0], pairs[:, 1]], atol=1e-3, rtol=1e-3
         )
 
-    def test_exact_and_low_rank_h_preserve_scaling_and_permutation(self):
+    def test_exact_and_learned_h_preserve_scaling_and_permutation(self):
         scales = torch.tensor([0.02, -0.4, 3.0, 20.0], dtype=self.x.dtype)
         permutation = torch.tensor([2, 0, 3, 1])
-        for method in ("exact", "learned_low_rank"):
+        for method in ("exact", "learned_pair", "learned_low_rank"):
             model = AmortizedLK(width=8, h_method=method, h_rank=3).double().eval()
             with torch.no_grad():
                 base = model(self.x)[0]
@@ -302,6 +356,17 @@ class AmortizedLKTests(unittest.TestCase):
                 permuted = model(self.x[:, permutation])[0]
             self.assertTrue(torch.allclose(base, scaled, atol=1e-10, rtol=1e-10), method)
             self.assertTrue(torch.allclose(base[:, permutation][:, :, permutation], permuted, atol=1e-10, rtol=1e-10), method)
+
+    def test_learned_h_preserves_tiny_uniform_rescaling(self):
+        x = self.x[:1].float() * 1e-8
+        for method in ("learned_pair", "learned_low_rank"):
+            model = AmortizedLK(width=8, h_method=method, h_rank=3).eval()
+            with torch.no_grad():
+                base = model(x)[0]
+                scaled = model(x * 1e4)[0]
+            torch.testing.assert_close(
+                base, scaled, atol=1e-5, rtol=1e-4, msg=method
+            )
 
     def test_coefficient_only_forward(self):
         model = AmortizedLK(width=8, h_method="exact").double()
